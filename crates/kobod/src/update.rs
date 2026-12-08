@@ -164,6 +164,16 @@ pub fn apply(url: &str, sha256: &str) -> Result<(), DeviceError> {
     // one used to download it again, tens of megabytes on a reader's Wi-Fi,
     // and swap it in a second time, which retired the release just installed
     // as the "previous" copy and threw away the one an owner could go back to.
+    // Asked before anything is fetched, and on both ways in: the background
+    // check never offers one here, and this is what answers the settings
+    // screen. See `autoupdate::published_releases_start_here`.
+    if !crate::autoupdate::published_releases_start_here() {
+        let reason = "published releases cannot start on this reader's firmware, so this \
+                      Cobalt is kept; update it from a source checkout with 'kobo setup'";
+        trace(&format!("platform update: {reason}"));
+        record_failure(Path::new(ADDS), reason);
+        return Err(DeviceError::Backend);
+    }
     if already_staged(Path::new(ADDS), sha256) {
         trace("platform update: that release is already staged for the next start");
         return Ok(());

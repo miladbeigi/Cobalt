@@ -382,7 +382,7 @@ fn apply_volume(volume: &Path, found: &[Finding]) -> Result<Vec<String>, String>
         done.push("launch script put back".to_owned());
     }
     if found.contains(&Finding::EntryMissing) {
-        menu::install(volume, None, setup::INSTALL_FOLDER, false)?;
+        menu::install_for(volume, None, setup::INSTALL_FOLDER, false, &menu::QT5)?;
         done.push(format!("Cobalt menu entry written to {}", menu::CONFIG));
     }
     Ok(done)

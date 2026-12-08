@@ -7,6 +7,14 @@ Cobalt is tested on the models and firmware in the
 firmware, Cobalt shows what has not been tested and asks before it starts.
 Kobo firmware 5.x is not supported.
 
+Firmware 6.x is experimental and untested on a device. On it, the terminal
+install stages the [NickelMenu fork](https://github.com/nicoverbruggen/NickelMenu)
+that hooks the Qt6 firmware (`.kobo/Kobo.tgz`) in place of upstream NickelMenu.
+That firmware extracts the archive only into its own program folder, so setup
+cannot install an SSH key there and continues as with `--no-ssh`; apps that
+need your computer will not reach the reader. The browser installer still
+refuses 6.x.
+
 ## What you need
 
 - A charged Kobo. The Kobo's own installer does nothing if the battery is low,

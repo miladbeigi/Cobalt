@@ -23,7 +23,7 @@
 //! NickelMenu would have made itself a few seconds later.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Where the firmware loads Qt plugins from, NickelMenu among them.
@@ -35,6 +35,24 @@ pub const LIBRARY: &str = "libnm.so";
 /// The same library while NickelMenu's start window is open, or after a start
 /// that was interrupted.
 pub const FAILSAFE: &str = "libnm.so.failsafe";
+
+/// Where the failsafe copy is, if there is one.
+///
+/// Upstream NickelMenu renames the library in place, so its failsafe copy sits
+/// beside it in the plugin directory. The fork that hooks the Qt6 firmware
+/// (5.18 and 6.x) moves it one directory up instead, to
+/// `/usr/local/Kobo/libnm.so.failsafe`, where no plugin loader looks. Both are
+/// the same filesystem as the plugin directory, so either can be renamed or
+/// linked back. Looking in only the first place would read an open window on
+/// a 6.x reader as "not installed" and let a session stop Nickel inside it.
+fn failsafe_in(directory: &Path) -> Option<PathBuf> {
+    let beside = directory.join(FAILSAFE);
+    if fs::symlink_metadata(&beside).is_ok() {
+        return Some(beside);
+    }
+    let above = directory.parent()?.join(FAILSAFE);
+    fs::symlink_metadata(&above).is_ok().then_some(above)
+}
 
 /// How long after Nickel starts the window can still be open.
 ///
@@ -68,7 +86,7 @@ pub enum MenuState {
 pub fn state_in(directory: &Path) -> MenuState {
     if directory.join(LIBRARY).is_file() {
         MenuState::Loaded
-    } else if directory.join(FAILSAFE).is_file() {
+    } else if failsafe_in(directory).is_some_and(|path| path.is_file()) {
         MenuState::Failsafe
     } else {
         MenuState::Absent
@@ -185,7 +203,7 @@ impl Witness {
     /// a clean, working state.
     #[must_use]
     pub fn take(directory: &Path) -> Option<Self> {
-        if directory.join(FAILSAFE).exists() {
+        if failsafe_in(directory).is_some() {
             return None;
         }
         Identity::of(&directory.join(LIBRARY)).map(|identity| Self { identity })
@@ -206,7 +224,9 @@ impl Witness {
         if library.exists() || fs::symlink_metadata(&library).is_ok() {
             return Restored::AlreadyLoaded;
         }
-        let failsafe = directory.join(FAILSAFE);
+        let Some(failsafe) = failsafe_in(directory) else {
+            return Restored::LeftAlone;
+        };
         if Identity::of(&failsafe) != Some(self.identity) {
             return Restored::LeftAlone;
         }
@@ -215,8 +235,10 @@ impl Witness {
         }
         // The rename is only as durable as the directory entry, and the next
         // thing that happens is a reboot.
-        if let Ok(handle) = fs::File::open(directory) {
-            let _ = handle.sync_all();
+        for changed in [Some(directory), failsafe.parent()].into_iter().flatten() {
+            if let Ok(handle) = fs::File::open(changed) {
+                let _ = handle.sync_all();
+            }
         }
         Restored::PutBack
     }
@@ -228,8 +250,8 @@ impl Witness {
 /// installer put there between the check and the rename would be lost under
 /// the old one. A hard link fails when the name is taken, which makes the
 /// check and the move one step, and only then is the failsafe name removed.
-/// Both names are in one directory on one filesystem, so the link cannot fail
-/// for crossing a device.
+/// Both names are on one filesystem, in one directory or in a directory and
+/// its parent, so the link cannot fail for crossing a device.
 fn put_back(failsafe: &Path, library: &Path) -> std::io::Result<()> {
     fs::hard_link(failsafe, library)?;
     fs::remove_file(failsafe)
@@ -269,6 +291,42 @@ mod tests {
         fs::write(plugins.join(FAILSAFE), b"nm").expect("failsafe");
         assert_eq!(state_in(&plugins), MenuState::Failsafe);
         let _ = fs::remove_dir_all(plugins);
+    }
+
+    /// The Qt6 fork's arrangement: the plugin directory, and its parent
+    /// where that fork keeps the failsafe copy.
+    fn nested(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let parent = directory(name);
+        let plugins = parent.join("imageformats");
+        fs::create_dir_all(&plugins).expect("create nested plugin directory");
+        (parent, plugins)
+    }
+
+    #[test]
+    fn a_failsafe_copy_one_directory_up_is_the_same_open_window() {
+        // Missing this is how a session on 6.x firmware would stop Nickel
+        // inside the window and leave the reader with no menu.
+        let (parent, plugins) = nested("failsafe-above");
+        fs::write(parent.join(FAILSAFE), b"nm").expect("failsafe");
+        assert_eq!(state_in(&plugins), MenuState::Failsafe);
+        assert!(Witness::take(&plugins).is_none());
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn a_witnessed_library_moved_one_directory_up_is_put_back() {
+        let (parent, plugins) = nested("put-back-above");
+        fs::write(plugins.join(LIBRARY), b"nickel menu").expect("library");
+        let witness = Witness::take(&plugins).expect("a clean menu is witnessed");
+        fs::rename(plugins.join(LIBRARY), parent.join(FAILSAFE)).expect("open the window");
+        assert!(!witness.closed(&plugins));
+        assert_eq!(witness.restore(&plugins), Restored::PutBack);
+        assert_eq!(
+            fs::read(plugins.join(LIBRARY)).expect("library is back"),
+            b"nickel menu"
+        );
+        assert!(!parent.join(FAILSAFE).exists());
+        let _ = fs::remove_dir_all(parent);
     }
 
     #[test]

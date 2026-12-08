@@ -67,6 +67,73 @@ pub const ARCHIVE_MEMBERS: &[&str] = &[
 /// archive rather than made to wait for a second run.
 pub const KOBOROOT: &str = ".kobo/KoboRoot.tgz";
 
+/// One NickelMenu build: where it comes from and how the firmware takes it.
+///
+/// There are two because Kobo's firmware comes in two generations that
+/// cannot share a plugin. 4.x is Qt5 and takes upstream NickelMenu from
+/// `KoboRoot.tgz`, extracted as root from `/`. 6.x is Qt6, which upstream
+/// does not hook; a maintained fork does, and that firmware takes it from
+/// `Kobo.tgz`, extracted beneath `/usr/local/Kobo` and nowhere else.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Package {
+    /// The release this CLI installs, as its publisher tags it.
+    pub version: &'static str,
+    /// Where that release is downloaded from.
+    pub url: &'static str,
+    /// The SHA-256 of the release archive, measured from the published artifact.
+    pub digest: &'static str,
+    /// Every path the archive is permitted to contain.
+    pub members: &'static [&'static str],
+    /// The firmware's install slot for it, relative to the mounted volume.
+    pub slot: &'static str,
+    /// Whether the firmware extracts the slot from `/` as root.
+    ///
+    /// False on 6.x, where nothing outside the reader's own program folder
+    /// can be written this way. That is also why setup cannot put an SSH key
+    /// on those readers: `authorized_keys` is not under that folder.
+    pub extracts_as_root: bool,
+}
+
+/// Upstream NickelMenu, for the Qt5 firmware (4.x).
+pub const QT5: Package = Package {
+    version: VERSION,
+    url: RELEASE_URL,
+    digest: RELEASE_DIGEST,
+    members: ARCHIVE_MEMBERS,
+    slot: KOBOROOT,
+    extracts_as_root: true,
+};
+
+/// The fork of NickelMenu that hooks the Qt6 firmware (6.x).
+///
+/// <https://github.com/nicoverbruggen/NickelMenu>. Its archive holds only the
+/// plugin; the plugin writes its own `doc` into [`CONFIG_FOLDER`] the first
+/// time Nickel loads it, which is when [`INSTALLED_MARKER`] appears.
+pub const QT6: Package = Package {
+    version: "fork-v1.5",
+    url: "https://github.com/nicoverbruggen/NickelMenu/releases/download/fork-v1.5/Kobo.tgz",
+    digest: "a0fb20abadcda1bed4b29d1bd351f5f08e64b249d1ad30393f955923079900b8",
+    members: &["imageformats/libnm.so"],
+    slot: ".kobo/Kobo.tgz",
+    extracts_as_root: false,
+};
+
+/// Every package, for an undo that has to recognise either one's leftovers.
+pub const PACKAGES: &[&Package] = &[&QT5, &QT6];
+
+/// The package a reader on `firmware` takes.
+///
+/// Anything that is not plainly 6.x gets the Qt5 one, which is what every
+/// reader got before there were two. A generation with no package at all is
+/// refused before this is ever asked (`setup::install_profile`).
+#[must_use]
+pub fn package_for(firmware: Option<&str>) -> &'static Package {
+    match firmware.and_then(kobo_profile::firmware_generation) {
+        Some(6) => &QT6,
+        _ => &QT5,
+    }
+}
+
 /// NickelMenu's configuration folder, relative to the mounted volume.
 pub const CONFIG_FOLDER: &str = ".adds/nm";
 
@@ -137,12 +204,13 @@ pub enum Menu {
 }
 
 impl Menu {
-    /// One line for the report.
+    /// One line for the report, naming the package this reader takes.
     #[must_use]
-    pub fn describe(&self) -> String {
+    pub fn describe_for(&self, package: &Package) -> String {
+        let (version, slot) = (package.version, package.slot);
         match self {
             Self::Staged => format!(
-                "NickelMenu {VERSION} staged in {KOBOROOT}, and a Cobalt entry written to \
+                "NickelMenu {version} staged in {slot}, and a Cobalt entry written to \
                  {CONFIG}. The reader installs it at the next restart."
             ),
             Self::Added => format!("Cobalt entry written to {CONFIG}"),
@@ -154,7 +222,7 @@ impl Menu {
                  NickelMenu again; that keeps every menu entry already on the reader."
             ),
             Self::SlotTaken => format!(
-                "menu entry written, but {KOBOROOT} already holds another mod's archive, so \
+                "menu entry written, but {slot} already holds another mod's archive, so \
                  NickelMenu was not staged. Restart the reader to let that one install, then \
                  run this again."
             ),
@@ -168,8 +236,8 @@ impl Menu {
 ///
 /// When the archive cannot be listed, or names a member outside
 /// [`ARCHIVE_MEMBERS`].
-pub fn check_archive(archive: &Path) -> Result<(), String> {
-    check_members(&listing(archive)?)
+pub fn check_archive(archive: &Path, package: &Package) -> Result<(), String> {
+    check_members_for(&listing(archive)?, package)
 }
 
 /// What `tar` says is in an archive, or why it could not say.
@@ -195,7 +263,7 @@ fn listing(archive: &Path) -> Result<String, String> {
 /// installed, so it stays exact. This one decides what an undo may take back,
 /// and by then the archive may also carry the key `kobo setup` merged into it,
 /// which is still ours to remove.
-fn ours_to_unstage(archive: &Path) -> bool {
+fn ours_to_unstage(archive: &Path, package: &Package) -> bool {
     let Ok(listing) = listing(archive) else {
         return false;
     };
@@ -206,7 +274,8 @@ fn ours_to_unstage(archive: &Path) -> bool {
         .collect();
     !members.is_empty()
         && members.iter().all(|member| {
-            ARCHIVE_MEMBERS.contains(member) || crate::authorize::STAGED_MEMBERS.contains(member)
+            package.members.contains(member)
+                || (package.extracts_as_root && crate::authorize::STAGED_MEMBERS.contains(member))
         })
 }
 
@@ -215,22 +284,33 @@ fn ours_to_unstage(archive: &Path) -> bool {
 /// # Errors
 ///
 /// When any member is not one of [`ARCHIVE_MEMBERS`], or one is missing.
+#[cfg(test)]
 pub fn check_members(listing: &str) -> Result<(), String> {
+    check_members_for(listing, &QT5)
+}
+
+/// [`check_members`] against the package a particular reader takes.
+///
+/// # Errors
+///
+/// When any member is not one of the package's, or one is missing.
+pub fn check_members_for(listing: &str, package: &Package) -> Result<(), String> {
+    let wanted = package.members;
     let members: Vec<&str> = listing
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
     for member in &members {
-        if !ARCHIVE_MEMBERS.contains(member) {
+        if !wanted.contains(member) {
             return Err(format!(
                 "refusing to install this archive: it would extract {member} as root, and the \
                  only paths expected of NickelMenu are {}",
-                ARCHIVE_MEMBERS.join(" and ")
+                wanted.join(" and ")
             ));
         }
     }
-    for expected in ARCHIVE_MEMBERS {
+    for expected in wanted {
         if !members.contains(expected) {
             return Err(format!(
                 "refusing to install this archive: it does not contain {expected}"
@@ -283,11 +363,27 @@ pub fn marker_stale(volume: &Path) -> bool {
 /// # Errors
 ///
 /// When the archive fails [`check_archive`], or a write to the volume fails.
+#[cfg(test)]
 pub fn install(
     volume: &Path,
     archive: Option<&Path>,
     install_folder: &str,
     force: bool,
+) -> Result<Menu, String> {
+    install_for(volume, archive, install_folder, force, &QT5)
+}
+
+/// [`install`] with the package a particular reader takes.
+///
+/// # Errors
+///
+/// When the archive fails [`check_archive`], or a write to the volume fails.
+pub fn install_for(
+    volume: &Path,
+    archive: Option<&Path>,
+    install_folder: &str,
+    force: bool,
+    package: &Package,
 ) -> Result<Menu, String> {
     let folder = volume.join(CONFIG_FOLDER);
     fs::create_dir_all(&folder).map_err(|error| format!("create {}: {error}", folder.display()))?;
@@ -322,9 +418,9 @@ pub fn install(
     let Some(archive) = archive else {
         return Ok(Menu::Unchanged);
     };
-    check_archive(archive)?;
+    check_archive(archive, package)?;
 
-    let slot = volume.join(KOBOROOT);
+    let slot = volume.join(package.slot);
     if slot.exists() {
         return Ok(Menu::SlotTaken);
     }
@@ -374,10 +470,15 @@ pub fn remove(volume: &Path) -> Result<Removed, String> {
     // Only ours. An archive that holds anything this tool does not stage is
     // somebody else's, and taking it away would be undoing something this
     // command never did.
-    let slot = volume.join(KOBOROOT);
-    if slot.exists() && ours_to_unstage(&slot) {
-        fs::remove_file(&slot).map_err(|error| format!("remove {}: {error}", slot.display()))?;
-        removed.unstaged = true;
+    // Either slot, because an undo may meet a reader whose firmware changed
+    // generation after the archive was staged.
+    for package in PACKAGES {
+        let slot = volume.join(package.slot);
+        if slot.exists() && ours_to_unstage(&slot, package) {
+            fs::remove_file(&slot)
+                .map_err(|error| format!("remove {}: {error}", slot.display()))?;
+            removed.unstaged = true;
+        }
     }
 
     if !installed(volume) {
@@ -420,8 +521,9 @@ fn only_ours(volume: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// When the download fails, or the digest is not [`RELEASE_DIGEST`].
-pub fn download(into: &Path) -> Result<(), String> {
+/// When the download fails, or the digest is not the package's.
+pub fn download(into: &Path, package: &Package) -> Result<(), String> {
+    let (version, wanted) = (package.version, package.digest);
     let output = Command::new("curl")
         .args([
             "--silent",
@@ -431,21 +533,21 @@ pub fn download(into: &Path) -> Result<(), String> {
             "--output",
         ])
         .arg(into)
-        .arg(RELEASE_URL)
+        .arg(package.url)
         .output()
         .map_err(|error| format!("curl: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "download NickelMenu {VERSION}: {}",
+            "download NickelMenu {version}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     let bytes = fs::read(into).map_err(|error| format!("read {}: {error}", into.display()))?;
     let digest = crate::sha256::hex_digest(&bytes);
-    if digest != RELEASE_DIGEST {
+    if digest != wanted {
         let _ = fs::remove_file(into);
         return Err(format!(
-            "NickelMenu {VERSION} downloaded as {digest}, expected {RELEASE_DIGEST}"
+            "NickelMenu {version} downloaded as {digest}, expected {wanted}"
         ));
     }
     Ok(())
@@ -524,7 +626,10 @@ mod tests {
         );
         let slot = volume.join(KOBOROOT);
         fs::write(&slot, gzipped(&merged)).expect("stage the merged archive");
-        assert!(check_archive(&slot).is_err(), "it is not a plain release");
+        assert!(
+            check_archive(&slot, &QT5).is_err(),
+            "it is not a plain release"
+        );
         let removed = remove(&volume).expect("undo");
         assert!(removed.unstaged, "the merged archive was left behind");
         assert!(!slot.exists());
@@ -779,7 +884,7 @@ mod tests {
             .expect("run tar")
             .success());
 
-        let error = check_archive(&archive).expect_err("refused");
+        let error = check_archive(&archive, &QT5).expect_err("refused");
         assert!(error.contains("./etc/init.d/rcS"), "{error}");
 
         // And the refusal must stop the install, not merely be noticed.
@@ -789,11 +894,61 @@ mod tests {
         let _ = fs::remove_dir_all(&volume);
     }
 
+    #[test]
+    fn a_6x_reader_takes_the_qt6_package_and_everything_else_the_qt5_one() {
+        assert_eq!(package_for(Some("6.0.279225")), &QT6);
+        assert_eq!(package_for(Some("4.45.23697")), &QT5);
+        assert_eq!(package_for(Some("unknown")), &QT5);
+        assert_eq!(package_for(None), &QT5);
+    }
+
+    #[test]
+    fn the_qt6_archive_is_the_plugin_alone_and_nothing_outside_the_program_folder() {
+        check_members_for("imageformats/libnm.so\n", &QT6).expect("the real listing passes");
+        // The Qt5 listing is wrong for it, and so is anything that climbs out.
+        assert!(check_members_for(&listing(ARCHIVE_MEMBERS), &QT6).is_err());
+        assert!(check_members_for("imageformats/libnm.so\n../etc/init.d/rcS\n", &QT6).is_err());
+        assert!(QT6.members.iter().all(|member| !member.contains("..")));
+    }
+
+    #[test]
+    fn a_6x_install_stages_kobo_tgz_and_leaves_the_qt5_slot_alone() {
+        let volume = volume();
+        let archive = volume.join("release.tgz");
+        stub_archive_of(&archive, QT6.members);
+
+        let menu =
+            install_for(&volume, Some(&archive), ".adds/cobalt", false, &QT6).expect("install");
+        assert_eq!(menu, Menu::Staged);
+        assert!(volume.join(QT6.slot).exists());
+        assert!(!volume.join(KOBOROOT).exists());
+        assert!(menu.describe_for(&QT6).contains(".kobo/Kobo.tgz"));
+
+        // The Qt5 archive is refused for a 6.x reader rather than staged.
+        let qt5 = volume.join("qt5.tgz");
+        stub_archive(&qt5);
+        fs::remove_file(volume.join(QT6.slot)).expect("clear the slot");
+        assert!(install_for(&volume, Some(&qt5), ".adds/cobalt", false, &QT6).is_err());
+        assert!(!volume.join(QT6.slot).exists(), "nothing was staged");
+
+        // And an undo takes back what a 6.x setup staged.
+        install_for(&volume, Some(&archive), ".adds/cobalt", false, &QT6).expect("install");
+        let removed = remove(&volume).expect("remove");
+        assert!(removed.unstaged);
+        assert!(!volume.join(QT6.slot).exists());
+        let _ = fs::remove_dir_all(&volume);
+    }
+
     /// A real gzipped tar with the two expected members and nothing in them.
     fn stub_archive(at: &Path) {
+        stub_archive_of(at, ARCHIVE_MEMBERS);
+    }
+
+    /// The same, for any package's member list.
+    fn stub_archive_of(at: &Path, members: &[&str]) {
         let staging = at.with_extension("staging");
         let _ = fs::remove_dir_all(&staging);
-        for member in ARCHIVE_MEMBERS {
+        for member in members {
             let path = staging.join(member.trim_start_matches("./"));
             fs::create_dir_all(path.parent().expect("a parent")).expect("make the tree");
             fs::write(&path, b"").expect("write a member");
@@ -803,7 +958,7 @@ mod tests {
             .arg(at)
             .arg("-C")
             .arg(&staging)
-            .args(ARCHIVE_MEMBERS)
+            .args(members)
             .status()
             .expect("run tar");
         assert!(status.success(), "tar failed");

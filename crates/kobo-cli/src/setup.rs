@@ -234,8 +234,8 @@ pub fn install_profile(reader: &Mounted) -> Result<Identified, String> {
     if !kobo_profile::launchable_generation(&reader.firmware) {
         return Err(format!(
             "firmware {} cannot start Cobalt: NickelMenu is the only way in from the \
-             reader's own menus and it does not hook the {}.x firmware, so an installation \
-             here could never be launched",
+             reader's own menus and no build of it this tool installs hooks the {}.x \
+             firmware, so an installation here could never be launched",
             reader.firmware,
             reader.firmware.split('.').next().unwrap_or("that")
         ));
@@ -1370,7 +1370,11 @@ impl Report {
         }
         match &self.menu {
             Some(Ok(menu)) => {
-                let _ = writeln!(text, "  · {}", menu.describe());
+                let _ = writeln!(
+                    text,
+                    "  · {}",
+                    menu.describe_for(crate::menu::package_for(firmware))
+                );
             }
             // Reported, not raised. The install itself succeeded, and Cobalt
             // still starts from start.sh over SSH without any menu entry.

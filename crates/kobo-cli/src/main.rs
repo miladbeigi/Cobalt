@@ -6335,13 +6335,28 @@ fn setup_device_with_confirmation(
         &SetupPayload,
     ) -> Result<bool, String>,
 ) -> Result<(), String> {
-    let options = parse_setup(arguments)?;
+    let mut options = parse_setup(arguments)?;
     let reader = wait_for_mounted_reader(options.volume.as_deref(), options.wait_for_reader)?;
     let identified = if options.mode == SetupMode::Undo {
         setup::undo_profile(&reader)
     } else {
         setup::install_profile(&reader)?
     };
+    // The key reaches a reader inside an archive the firmware extracts as
+    // root. The 6.x firmware extracts only into its own program folder, so
+    // there is no way to deliver one, and an SSH server nothing can log in to
+    // is not worth turning on. Said here, once, rather than left to look like
+    // a setup that forgot.
+    let package = menu::package_for(Some(&reader.firmware));
+    if options.mode != SetupMode::Undo && !package.extracts_as_root && options.enable_ssh {
+        println!(
+            "note: firmware {} takes no archive this tool could carry an SSH key in, so \
+             setup continues as with --no-ssh. Apps that need this computer will not \
+             reach the reader.",
+            reader.firmware
+        );
+        options.enable_ssh = false;
+    }
     let payload = if options.mode == SetupMode::Undo {
         SetupPayload::Source
     } else {
@@ -6414,7 +6429,7 @@ fn setup_device_with_confirmation(
     let settings = setup::restore_settings(&reader.volume);
     let trust = setup::carry_trust_roots(&reader.volume);
     let menu = (options.menu != MenuEntry::Skip)
-        .then(|| add_menu_entry(&reader.volume, options.menu == MenuEntry::Force));
+        .then(|| add_menu_entry(&reader.volume, options.menu == MenuEntry::Force, package));
     // After the menu, because the firmware extracts exactly one archive and
     // the first draft of this raced the menu for it: staging the key first
     // meant NickelMenu reported the slot taken on every first-time setup, and
@@ -6524,13 +6539,23 @@ fn compressed(archive: &[u8]) -> Result<Vec<u8>, String> {
 /// menu entry (`start.sh` over SSH is how the whole project has been run so
 /// far) so a download that cannot happen on an aeroplane should not cost
 /// somebody the install they came for.
-fn add_menu_entry(volume: &Path, force: bool) -> Result<menu::Menu, String> {
+fn add_menu_entry(
+    volume: &Path,
+    force: bool,
+    package: &menu::Package,
+) -> Result<menu::Menu, String> {
     if menu::installed(volume) && !force {
-        return menu::install(volume, None, setup::INSTALL_FOLDER, false);
+        return menu::install_for(volume, None, setup::INSTALL_FOLDER, false, package);
     }
     let archive = env::temp_dir().join(format!("kobo-nickelmenu-{}.tgz", std::process::id()));
-    menu::download(&archive)?;
-    let outcome = menu::install(volume, Some(&archive), setup::INSTALL_FOLDER, force);
+    menu::download(&archive, package)?;
+    let outcome = menu::install_for(
+        volume,
+        Some(&archive),
+        setup::INSTALL_FOLDER,
+        force,
+        package,
+    );
     let _ = fs::remove_file(&archive);
     outcome
 }
@@ -6827,6 +6852,7 @@ fn dry_run_plan(options: &SetupOptions, reader: &setup::Mounted) -> String {
     // an archive that was never going to be written, and then described the
     // key as sharing it.
     let plugin_installed = menu::installed(&reader.volume);
+    let package = menu::package_for(Some(&reader.firmware));
     let would_stage = match options.menu {
         MenuEntry::Force => true,
         MenuEntry::Add => !plugin_installed,
@@ -6870,8 +6896,12 @@ fn dry_run_plan(options: &SetupOptions, reader: &setup::Mounted) -> String {
                 "would enable the firmware's root SSH server by renaming {}",
                 setup::SSH_DISABLED
             )
-        } else {
+        } else if package.extracts_as_root {
             "would leave the firmware's SSH server disabled, because --no-ssh was given".to_owned()
+        } else {
+            "would leave the firmware's SSH server as it is, because this firmware takes no\n\
+             \x20 archive that could carry a key to it"
+                .to_owned()
         },
         if options.menu == MenuEntry::Skip {
             "would add no menu entry, because --no-menu was given".to_owned()
@@ -6898,9 +6928,9 @@ fn dry_run_plan(options: &SetupOptions, reader: &setup::Mounted) -> String {
                  \x20 for the firmware to extract, after checking that the archive contains\n\
                  \x20 nothing but {}",
                 menu::CONFIG,
-                menu::VERSION,
-                menu::KOBOROOT,
-                menu::ARCHIVE_MEMBERS.join(" and "),
+                package.version,
+                package.slot,
+                package.members.join(" and "),
             )
         },
         describe_key_plan(options, would_stage),
@@ -6909,6 +6939,8 @@ fn dry_run_plan(options: &SetupOptions, reader: &setup::Mounted) -> String {
         match (would_stage, options.enable_ssh && options.authorize_key,) {
             (true, true) =>
                 ", and nothing extracted as root but NickelMenu's own two files, one authorized_keys and the firmware's first-login marker",
+            (true, false) if !package.extracts_as_root =>
+                ", and nothing extracted by the firmware but NickelMenu's plugin, into its own program folder",
             (true, false) => ", and nothing extracted as root but NickelMenu's own two files",
             (false, true) => ", and nothing extracted as root but one authorized_keys and the firmware's first-login marker",
             (false, false) => ", nothing extracted as root",

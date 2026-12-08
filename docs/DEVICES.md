@@ -44,7 +44,9 @@ neither have devices missing from the table. Both still start, after the owner
 has been told what is untested and has agreed. `kobo setup` installs on them
 too, and says what is untested before asking to continue. Apart from the
 display families listed under *Which families* below, only firmware 5.x is
-refused, because NickelMenu cannot start Cobalt there. What that notice cannot
+refused, because NickelMenu cannot start Cobalt there. Firmware 6.x is taken
+as an untested branch, started through the NickelMenu fork for Qt6 firmware,
+and nobody has yet measured a reader on it. What that notice cannot
 do is turn either into tested hardware: adding a row still takes a read-only
 probe and the applicable attended evidence.
 

@@ -1238,12 +1238,15 @@ pub enum Standing {
     Unmeasured,
 }
 
-/// The firmware generation Cobalt can be started on.
+/// The firmware generations Cobalt can be started on.
 ///
 /// NickelMenu is the only way into Cobalt from the reader's own menus, and it
 /// hooks Nickel by resolving mangled C++ symbols out of `libnickel` and
-/// rewriting a GOT entry behind one of them. That is a 4.x arrangement. It does
-/// not hold on the 5.x firmware, so a 5.x reader could be installed onto and
+/// rewriting a GOT entry behind one of them. Upstream NickelMenu does that on
+/// the Qt5 firmware, 4.x, and nowhere else. The 6.x firmware is Qt6, and a
+/// maintained fork of NickelMenu hooks it with a separate plugin build, which
+/// `kobo setup` stages on those readers instead (see `menu::QT6` in the CLI).
+/// Nothing is pinned for 5.x, so a 5.x reader could be installed onto and
 /// then have no way to start what was installed.
 ///
 /// This is why the generation is checked apart from the branch. An untested
@@ -1251,7 +1254,7 @@ pub enum Standing {
 /// lets them. A reader that cannot launch Cobalt at all is not a risk, it is a
 /// dead end, and consenting to it would only mean agreeing to a device that
 /// does nothing.
-pub const SUPPORTED_FIRMWARE_GENERATION: u32 = 4;
+pub const SUPPORTED_FIRMWARE_GENERATIONS: &[u32] = &[4, 6];
 
 /// How the blocker for an unlaunchable firmware generation begins.
 ///
@@ -1881,7 +1884,7 @@ impl DeviceProfile {
             // reader NickelMenu cannot hook has nothing to weigh: it would be
             // installed onto and then never able to start.
             Some(version) if !launchable_generation(version) => blockers.push(format!(
-                "{FIRMWARE_GENERATION_BLOCKER}: expected {SUPPORTED_FIRMWARE_GENERATION}.x, \
+                "{FIRMWARE_GENERATION_BLOCKER}: expected 4.x or 6.x, \
                  found {version}, which NickelMenu cannot hook"
             )),
             Some(version) if self.accepts_firmware(version) => {}
@@ -2411,10 +2414,19 @@ where
 /// an installation it cannot run.
 #[must_use]
 pub fn launchable_generation(version: &str) -> bool {
+    firmware_generation(version)
+        .is_some_and(|major| SUPPORTED_FIRMWARE_GENERATIONS.contains(&major))
+}
+
+/// The generation a firmware version belongs to: its first component.
+///
+/// `None` for a version that names no branch, for the reason given on
+/// [`launchable_generation`].
+#[must_use]
+pub fn firmware_generation(version: &str) -> Option<u32> {
     firmware_branch(version)
         .and_then(|branch| branch.split('.').next())
         .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major == SUPPORTED_FIRMWARE_GENERATION)
 }
 
 /// The release branch a firmware version belongs to, as `major.minor`.
@@ -4394,6 +4406,28 @@ mod tests {
         assert!(
             !blockers.is_empty(),
             "a 5.x reader must not be waivable: {blockers:?}"
+        );
+    }
+
+    #[test]
+    fn a_6x_reader_is_an_untested_branch_an_owner_can_accept_not_a_dead_end() {
+        // The Qt6 firmware has a NickelMenu build that hooks it, so a 6.x
+        // reader can start what is installed. What is left is an unmeasured
+        // branch, which is the blocker the consent path exists to waive.
+        assert!(super::launchable_generation("6.0.279225"));
+        assert_eq!(super::firmware_generation("6.0.279225"), Some(6));
+        assert!(!super::launchable_generation("5.18.250000"));
+        let snapshot = clara_bw_on_firmware("6.0.279225");
+        assert!(
+            CLARA_BW_391.unwaivable_write_blockers(&snapshot).is_empty(),
+            "a 6.x Clara BW on the measured kernel must be waivable"
+        );
+        assert!(
+            CLARA_BW_391
+                .write_identity_blockers(&snapshot)
+                .iter()
+                .any(|blocker| blocker.starts_with(super::FIRMWARE_BLOCKER)),
+            "and it still raises the untested-branch blocker until someone measures it"
         );
     }
 

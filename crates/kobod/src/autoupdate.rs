@@ -219,6 +219,9 @@ fn stale_apps(root: &Path, channel: UpdateChannel) -> Vec<String> {
 /// A strictly newer published release, with its signed manifest verified, or
 /// nothing. All-or-nothing on purpose: unsigned metadata is not an update.
 fn platform_update(installed: &str, channel: UpdateChannel) -> Option<PlatformUpdate> {
+    if !published_releases_start_here() {
+        return None;
+    }
     let endpoint = match channel {
         UpdateChannel::Stable => STABLE_RELEASES,
         UpdateChannel::Beta => BETA_RELEASES,
@@ -237,6 +240,32 @@ fn platform_update(installed: &str, channel: UpdateChannel) -> Option<PlatformUp
     let signature = String::from_utf8(signature).ok()?;
     let manifest = kobo_app_store::verify_release_manifest(&manifest, &signature).ok()?;
     platform_from_manifest(release, &manifest)
+}
+
+/// Whether a release from [`STABLE_RELEASES`] could be started on this reader.
+///
+/// The published releases refuse every firmware generation but 4.x when they
+/// start, and no consent waives it. This build runs on 6.x as well, so on such
+/// a reader an update to a published release would replace a Cobalt that
+/// starts with one that never can, and the owner's only way back would be a
+/// USB cable. Until a published release takes 6.x, a reader there keeps the
+/// Cobalt it has and is updated from a source checkout with `kobo setup`.
+#[must_use]
+pub fn published_releases_start_here() -> bool {
+    published_releases_start_on(
+        fs::read_to_string("/mnt/onboard/.kobo/version")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The judgement, apart from the file. An unreadable version says nothing, and
+/// is left to the release's own checks rather than guessed at here.
+fn published_releases_start_on(version_file: Option<&str>) -> bool {
+    version_file
+        .and_then(|text| text.trim().split(',').nth(2))
+        .and_then(kobo_profile::firmware_generation)
+        .is_none_or(|generation| generation == 4)
 }
 
 fn platform_from_manifest(
@@ -447,6 +476,21 @@ fn numbers(version: &str) -> Option<(u64, u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reader_on_6x_is_never_offered_a_published_release() {
+        use super::published_releases_start_on;
+        let clara = |firmware: &str| {
+            format!(
+                "N365SERIAL,4.9.77,{firmware},4.9.77,4.9.77,00000000-0000-0000-0000-000000000391\n"
+            )
+        };
+        assert!(published_releases_start_on(Some(&clara("4.45.23697"))));
+        assert!(!published_releases_start_on(Some(&clara("6.0.279225"))));
+        // Nothing readable is nothing known, and the release decides for itself.
+        assert!(published_releases_start_on(None));
+        assert!(published_releases_start_on(Some("not a version file")));
+    }
+
     use super::{
         beta_release_from, manifest_names, newer, parse, plan_with, platform_from_manifest,
         preferences, release_from, render, set_preferences, signed_metadata_beside, PlatformUpdate,
