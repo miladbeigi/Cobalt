@@ -39,8 +39,22 @@ const SUSPEND: &str = "com.kobo.watchdog.Sickel.Suspend";
 const RESUME: &str = "com.kobo.watchdog.Sickel.Resume";
 const PING: &str = "com.kobo.watchdog.Sickel.Ping";
 /// Present on the device; the platform ships no D-Bus client of its own.
-const DBUS_SEND: &str = "/bin/dbus-send";
-const DBUS_MONITOR: &str = "/bin/dbus-monitor";
+///
+/// The 4.x firmware keeps both tools in `/bin`. The 6.x firmware is a
+/// different userland and keeps them in `/usr/bin`, where a fixed `/bin` path
+/// ended every session before it began with "No such file or directory".
+const DBUS_SEND: &[&str] = &["/bin/dbus-send", "/usr/bin/dbus-send"];
+const DBUS_MONITOR: &[&str] = &["/bin/dbus-monitor", "/usr/bin/dbus-monitor"];
+
+/// The first of `candidates` this reader has, or the first of all when it has
+/// none, so the error that follows names a path an owner can go and look at.
+fn tool(candidates: &'static [&'static str]) -> &'static str {
+    candidates
+        .iter()
+        .copied()
+        .find(|path| std::path::Path::new(path).is_file())
+        .unwrap_or(candidates[0])
+}
 
 #[derive(Debug)]
 pub enum SupervisorError {
@@ -348,7 +362,7 @@ impl fmt::Display for ResumedAfter {
 /// never produce two pings under one name. The reader holds one connection for
 /// its lifetime, so all of its pings share a name.
 fn wait_for_heartbeat(session_bus: &str, wait: Duration) -> ResumedAfter {
-    let child = Command::new(DBUS_MONITOR)
+    let child = Command::new(tool(DBUS_MONITOR))
         .arg("--session")
         .arg(format!(
             "type='method_call',interface='{SERVICE}',member='Ping'"
@@ -441,7 +455,7 @@ pub fn resume_with(session_bus: Option<&OsStr>) -> Result<(), SupervisorError> {
 }
 
 fn call(session_bus: &str, method: &str) -> Result<(), String> {
-    let output = Command::new(DBUS_SEND)
+    let output = Command::new(tool(DBUS_SEND))
         .arg("--session")
         // Without this `dbus-send` marks the message as expecting no reply and
         // exits zero the moment it has been written to the socket. Every way

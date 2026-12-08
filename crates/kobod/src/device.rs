@@ -1683,7 +1683,7 @@ pub fn present(
     let captured_supplicant_release_failed = if profile.reap_nickel_supplicant {
         trace("stopping the captured leftover supplicant before the reader returns");
         if let Err(error) =
-            network.release_captured(kobo_hal::network::SUPPLICANT_EXECUTABLE, STOP_GRACE)
+            network.release_captured(kobo_hal::network::supplicant_executable(), STOP_GRACE)
         {
             trace(&format!("the leftover supplicant would not stop: {error}"));
             true

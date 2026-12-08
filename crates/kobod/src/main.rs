@@ -644,9 +644,9 @@ fn restart_reader(state: &Path) -> Result<(), Box<dyn Error>> {
                 }
                 let mut executables = profile.leftover_radio_daemons.to_vec();
                 if profile.reap_nickel_supplicant
-                    && !executables.contains(&kobo_hal::network::SUPPLICANT_EXECUTABLE)
+                    && !executables.contains(&kobo_hal::network::supplicant_executable())
                 {
-                    executables.push(kobo_hal::network::SUPPLICANT_EXECUTABLE);
+                    executables.push(kobo_hal::network::supplicant_executable());
                 }
                 device::reap_leftover_radio_daemons(&executables);
             }

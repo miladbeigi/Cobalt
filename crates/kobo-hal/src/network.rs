@@ -33,8 +33,21 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The supplicant that owns the wireless association.
-pub const SUPPLICANT_EXECUTABLE: &str = "/bin/wpa_supplicant";
+/// Where the supplicant that owns the wireless association can live.
+///
+/// `/bin` on the 4.x firmware, `/usr/sbin` on 6.x.
+const SUPPLICANT_EXECUTABLES: &[&str] = &["/bin/wpa_supplicant", "/usr/sbin/wpa_supplicant"];
+
+/// The supplicant this reader has: the first candidate that exists, or the
+/// 4.x path when none does, so a message still names somewhere to look.
+#[must_use]
+pub fn supplicant_executable() -> &'static str {
+    SUPPLICANT_EXECUTABLES
+        .iter()
+        .copied()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or(SUPPLICANT_EXECUTABLES[0])
+}
 
 /// The DHCP client that owns the address and the default route.
 pub const DHCP_EXECUTABLE: &str = "/sbin/dhcpcd";
@@ -238,7 +251,7 @@ impl Connection {
     pub fn capture() -> Self {
         let mut daemons = Vec::new();
         let mut uncertain = Vec::new();
-        for executable in [SUPPLICANT_EXECUTABLE, DHCP_EXECUTABLE] {
+        for executable in [supplicant_executable(), DHCP_EXECUTABLE] {
             match Reader::find_running(executable) {
                 Ok(daemon) => daemons.push(daemon),
                 Err(ReaderError::NotRunning) => {}
